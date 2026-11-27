@@ -78,15 +78,12 @@ button.small{padding:6px 10px;font-size:12px;font-weight:500}
 <section class="card">
   <h2>高さ <button class="small" data-reset="pitch">リセット</button></h2>
   <p class="hint">フォルマントは声の「質感」です。0 のままだと高さだけが変わり、機械っぽさ・早回しっぽさが出にくくなります。男性→女性っぽくするときは＋側へ少し動かします。</p>
-  <div class="btns" style="margin-bottom:6px">
-    <button class="small" data-preset="m2f">男→女</button>
-    <button class="small" data-preset="f2m">女→男</button>
+  <div class="seg" id="engine" style="margin:4px 0 2px">
+    <button data-e="kar">伴奏あり</button>
+    <button data-e="voice">声だけ</button>
+    <button data-e="rt">リアルタイム</button>
   </div>
-  <div class="seg" id="kar" style="margin:10px 0 2px">
-    <button data-k="1">伴奏あり</button>
-    <button data-k="0">声だけ（速い）</button>
-  </div>
-  <p class="hint" style="margin-top:6px">伴奏ありは、ドラムなどのアタックをぼやけさせずに高さを変えます（処理に約2倍の時間がかかります）。</p>
+  <p class="hint" style="margin-top:6px" id="engineHint"></p>
   <div class="row"><div class="top"><span>声の高さ（半音）</span><span class="val" id="v_pitch"></span></div>
     <input type="range" id="pitch" min="-12" max="12" step="0.5"></div>
   <div class="row"><div class="top"><span>フォルマント（声の質感）</span><span class="val" id="v_formant"></span></div>
@@ -129,7 +126,8 @@ const KARAOKE_OPTS = {percShift: 512, beta: 2, big: 1};
 const KEY = "voice-tuner-settings";
 let S = {...DEFAULTS};
 try { Object.assign(S, JSON.parse(localStorage.getItem(KEY) || "{}")); } catch(e){}
-if (typeof S.karaoke !== "boolean") S.karaoke = true;
+if (!["kar","voice","rt"].includes(S.engine)) S.engine = S.karaoke === false ? "voice" : "kar";
+delete S.karaoke;
 function saveSettings(){ try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e){} }
 
 const $ = id => document.getElementById(id);
@@ -231,7 +229,7 @@ async function shiftChannel(x, sr, pitchFactor, formantFactor, progress, cancell
       const src = k*p/F; let e;
       if (src >= half) e = env[half];
       else { const i0 = Math.floor(src), t = src - i0; e = env[i0]*(1-t) + env[i0+1]*t; }
-      gain[k] = e/env[k];
+      gain[k] = Math.min(8, e/env[k]);
     }
     // 位相：山は時間方向につなぎ、山のまわりは山との位相差を保つ（位相ロック）
     let np = 0; const thr = peak*1e-4;
@@ -345,6 +343,158 @@ async function shiftKeepDrums(x, sr, pf, ff, progress, cancelled, opts = {}){
   return y;
 }
 
+// ---------- リアルタイム用エンジン ----------
+// 再生しながら少しずつ作る版。窓を小さく・重なりを少なくして軽くしている（そのぶん音質は落ちる）。
+// AudioWorklet（再生中）と WAV 書き出しの両方で同じものを使う。
+class RTEngine {
+  constructor(sr){
+    const N = sr > 32000 ? 1024 : 512, half = N/2, Hs = N/4;
+    this.N = N; this.half = half; this.Hs = Hs; this.R = N*4;
+    this.fft = makeFFT(N);
+    this.win = new Float64Array(N);
+    for (let i=0;i<N;i++) this.win[i] = 0.5 - 0.5*Math.cos(2*Math.PI*i/N);
+    let ws = 0; for (let i=0;i<N;i+=Hs) ws += this.win[i]*this.win[i];
+    this.norm = 1/(N*ws);
+    this.nc = Math.min(half-2, Math.max(8, Math.round(sr*0.0014)));
+    this.mw = Math.max(2, Math.round(190/(sr/N)));
+    this.re = new Float64Array(N); this.im = new Float64Array(N);
+    this.cre = new Float64Array(N); this.cim = new Float64Array(N);
+    this.mag = new Float64Array(half+1); this.env = new Float64Array(half+1);
+    this.anaPh = new Float64Array(half+1); this.adv = new Float64Array(half+1);
+    this.peaks = new Int32Array(half+1);
+    this.p = 1; this.F = 1; this.chs = null; this.t = 0; this.voc = false;
+  }
+  load(chs, dual){
+    this.chs = chs; this.nproc = chs ? (dual ? 1 : chs.length) : 0; this.state = [];
+    for (let c=0;c<this.nproc;c++) this.state.push({
+      ring: new Float32Array(this.R), lastPh: new Float64Array(this.half+1), outPh: new Float64Array(this.half+1)
+    });
+    this.t = 0; this.voc = false;
+  }
+  setParams(p, F){ this.p = p; this.F = F; }
+  seek(t){ this.t = Math.max(0, Math.round(t)); this.voc = false; }
+  start(){
+    this.A = this.t - this.N; this.r = this.N*this.p; this.nf = 0; this.prevPos = 0; this.first = true;
+    for (const s of this.state){ s.ring.fill(0); s.lastPh.fill(0); s.outPh.fill(0); }
+    this.voc = true;
+  }
+  render(outs, n, off){
+    const chs = this.chs;
+    if (!chs){ for (const o of outs) o.fill(0, off, off+n); return; }
+    const len = chs[0].length;
+    if (this.p === 1 && this.F === 1){   // 変えないときは素通し
+      this.voc = false;
+      for (let i=0;i<n;i++){
+        for (let c=0;c<outs.length;c++){ const x = chs[Math.min(c, chs.length-1)]; outs[c][off+i] = this.t < len ? x[this.t] : 0; }
+        this.t++;
+      }
+      return;
+    }
+    if (!this.voc) this.start();
+    const Hs = this.Hs, mask = this.R - 1;
+    for (let i=0;i<n;i++){
+      while (this.nf*Hs < this.r + 3) this.frame();
+      const k = Math.floor(this.r), f = this.r - k;
+      for (let c=0;c<outs.length;c++){
+        const a = this.state[Math.min(c, this.nproc-1)].ring;
+        const x0 = a[(k-1)&mask], x1 = a[k&mask], x2 = a[(k+1)&mask], x3 = a[(k+2)&mask];
+        const c1 = 0.5*(x2-x0), c2 = x0 - 2.5*x1 + 2*x2 - 0.5*x3, c3 = 0.5*(x3-x0) + 1.5*(x1-x2);
+        outs[c][off+i] = ((c3*f + c2)*f + c1)*f + x1;
+      }
+      this.r += this.p; this.t++;
+    }
+  }
+  frame(){
+    const pos = Math.round(this.A);
+    const ha = this.first ? Math.max(1, Math.round(this.Hs/this.p)) : Math.max(1, pos - this.prevPos);
+    this.prevPos = pos;
+    for (let c=0;c<this.nproc;c++) this.frameCh(this.chs[c], this.state[c], pos, ha);
+    this.first = false; this.nf++; this.A += this.Hs/this.p;
+  }
+  frameCh(x, st, pos, ha){
+    const N = this.N, half = this.half, Hs = this.Hs, mask = this.R - 1, TWO_PI = 2*Math.PI;
+    const p = this.p, F = this.F, re = this.re, im = this.im, cre = this.cre, cim = this.cim;
+    const mag = this.mag, env = this.env, anaPh = this.anaPh, adv = this.adv, win = this.win;
+    const lastPh = st.lastPh, outPh = st.outPh, len = x.length;
+    for (let i=0;i<N;i++){ const j = pos + i; re[i] = (j >= 0 && j < len ? x[j] : 0)*win[i]; im[i] = 0; }
+    this.fft(re, im, false);
+    let peak = 1e-12;
+    for (let k=0;k<=half;k++){
+      const r = re[k], m = im[k], ph = Math.atan2(m, r);
+      mag[k] = Math.sqrt(r*r + m*m); if (mag[k] > peak) peak = mag[k];
+      const w = TWO_PI*k/N;
+      let d = ph - lastPh[k] - w*ha; d -= TWO_PI*Math.round(d/TWO_PI);
+      adv[k] = (w + d/ha)*Hs; lastPh[k] = ph; anaPh[k] = ph;
+    }
+    const floor = peak*1e-5, mw = this.mw, nc = this.nc;
+    for (let k=0;k<=half;k++){
+      let m = 0; const a = Math.max(0, k-mw), b = Math.min(half, k+mw);
+      for (let i=a;i<=b;i++) if (mag[i] > m) m = mag[i];
+      cre[k] = Math.log(m + floor); cim[k] = 0;
+    }
+    for (let k=half+1;k<N;k++){ cre[k] = cre[N-k]; cim[k] = 0; }
+    this.fft(cre, cim, true);
+    for (let n=0;n<N;n++){ if (n >= nc && n <= N-nc){ cre[n] = 0; cim[n] = 0; } else { cre[n] /= N; cim[n] = 0; } }
+    this.fft(cre, cim, false);
+    for (let k=0;k<=half;k++) env[k] = Math.exp(cre[k]);
+    // 位相ロック
+    const peaks = this.peaks; let np = 0; const thr = peak*1e-4;
+    for (let k=2;k<=half-2;k++){
+      const m = mag[k];
+      if (m > thr && m > mag[k-1] && m >= mag[k+1] && m > mag[k-2] && m >= mag[k+2]) peaks[np++] = k;
+    }
+    if (this.first){ for (let k=0;k<=half;k++) outPh[k] = anaPh[k]; }
+    else if (np === 0){ for (let k=0;k<=half;k++) outPh[k] += adv[k]; }
+    else {
+      for (let i=0;i<np;i++){ const k = peaks[i]; outPh[k] += adv[k]; }
+      let pi = 0, lo = 0;
+      const valley = i => { if (i >= np-1) return half+1; let v = peaks[i]; for (let j=peaks[i]; j<=peaks[i+1]; j++) if (mag[j] < mag[v]) v = j; return v; };
+      lo = valley(0);
+      for (let k=0;k<=half;k++){
+        while (k > lo){ pi++; lo = valley(pi); }
+        const kp = peaks[pi];
+        if (k !== kp) outPh[k] = outPh[kp] + anaPh[k] - anaPh[kp];
+      }
+    }
+    const cutBin = p > 1 ? half/p : half + 1;
+    for (let k=0;k<=half;k++){
+      let g = 0;
+      if (k < cutBin){
+        const s = k*p/F; let e;
+        if (s >= half) e = env[half]; else { const i0 = Math.floor(s), t = s - i0; e = env[i0]*(1-t) + env[i0+1]*t; }
+        g = Math.min(8, e/env[k]);
+      }
+      const m = mag[k]*g; re[k] = m*Math.cos(outPh[k]); im[k] = m*Math.sin(outPh[k]);
+    }
+    im[0] = 0; im[half] = 0;
+    for (let k=half+1;k<N;k++){ re[k] = re[N-k]; im[k] = -im[N-k]; }
+    this.fft(re, im, true);
+    const base = this.nf*Hs, ring = st.ring, norm = this.norm;
+    for (let i=N-Hs;i<N;i++) ring[(base+i)&mask] = 0;
+    for (let i=0;i<N;i++) ring[(base+i)&mask] += re[i]*win[i]*norm;
+  }
+}
+const WORKLET_SRC = makeFFT.toString() + "\n" + RTEngine.toString() + `
+class RTProc extends AudioWorkletProcessor {
+  constructor(){
+    super(); this.eng = new RTEngine(sampleRate); this.playing = false;
+    this.port.onmessage = e => {
+      const m = e.data;
+      if (m.type === "load"){ this.eng.load(m.chs, m.dual); this.playing = false; }
+      else if (m.type === "params") this.eng.setParams(m.p, m.F);
+      else if (m.type === "play"){ this.eng.seek(m.t); this.playing = true; }
+      else if (m.type === "stop") this.playing = false;
+    };
+  }
+  process(inputs, outputs){
+    const out = outputs[0];
+    if (!this.playing || !this.eng.chs){ for (const c of out) c.fill(0); return true; }
+    this.eng.render(out, out[0].length, 0);
+    return true;
+  }
+}
+registerProcessor("rt-shift", RTProc);`;
+
 // ---------- 音の流れ（EQ など） ----------
 function buildChain(ctx){
   const hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.Q.value = 0.707;
@@ -372,8 +522,9 @@ function buildChain(ctx){
 let ctx = null, chain = null;
 let origBuf = null, procBuf = null, fileName = "voice";
 let mode = "proc";
-let src = null, playing = false, startAt = 0, offset = 0, playToken = 0;
+let src = null, playing = false, startAt = 0, offset = 0, playToken = 0, rtPlaying = false;
 let procGen = 0, procParams = null, debounce = null;
+let rtNode = null, rtReady = null, rtLoaded = null;
 
 function ensureCtx(){
   if (!ctx){
@@ -386,6 +537,31 @@ function ensureCtx(){
 function setStatus(t, warn){ $("status").textContent = t; $("status").className = warn ? "warn" : ""; }
 function setBar(p){ $("bar").style.width = Math.round(p*100) + "%"; }
 const mmss = s => { s = Math.max(0, s|0); return Math.floor(s/60) + ":" + String(s%60).padStart(2,"0"); };
+const factors = () => [Math.pow(2, S.pitch/12), Math.pow(2, S.formant/12)];
+
+// ---------- リアルタイム再生（AudioWorklet） ----------
+function ensureRT(){
+  if (!rtReady){
+    rtReady = (async () => {
+      const url = URL.createObjectURL(new Blob([WORKLET_SRC], {type:"application/javascript"}));
+      await ctx.audioWorklet.addModule(url);
+      rtNode = new AudioWorkletNode(ctx, "rt-shift", {numberOfInputs: 0, outputChannelCount: [2]});
+      rtNode.connect(chain.input);
+    })();
+    rtReady.catch(() => { rtReady = null; });
+  }
+  return rtReady;
+}
+function rtSync(){
+  if (!rtNode || !origBuf) return;
+  if (rtLoaded !== origBuf){
+    const chs = []; for (let c=0;c<origBuf.numberOfChannels;c++) chs.push(origBuf.getChannelData(c));
+    rtNode.port.postMessage({type:"load", chs, dual: isDualMono(origBuf)});
+    rtLoaded = origBuf;
+  }
+  const [p, F] = factors(); rtNode.port.postMessage({type:"params", p, F});
+}
+const useRT = () => mode === "proc" && S.engine === "rt";
 
 // ---------- ファイル読み込み ----------
 $("file").addEventListener("change", async e => {
@@ -403,7 +579,7 @@ $("file").addEventListener("change", async e => {
   $("fileInfo").textContent = f.name + "（" + mmss(origBuf.duration) + "・" + (origBuf.numberOfChannels==1?"モノラル":"ステレオ") + "）";
   procBuf = null; procParams = null; offset = 0;
   $("seek").max = origBuf.duration; $("seek").value = 0; $("seek").disabled = false;
-  $("tDur").textContent = mmss(origBuf.duration);
+  $("tDur").textContent = mmss(origBuf.duration); $("tNow").textContent = "0:00";
   $("play").disabled = false; $("render").disabled = false;
   hideSave();
   startProcess();
@@ -412,7 +588,8 @@ $("file").addEventListener("change", async e => {
 // ---------- 変換 ----------
 function startProcess(){
   if (!origBuf) return;
-  const p = S.pitch, fm = S.formant, kar = S.karaoke;
+  if (S.engine === "rt"){ setBar(0); setStatus("リアルタイム：再生しながら調整できます"); return; }
+  const p = S.pitch, fm = S.formant, kar = S.engine === "kar";
   if (procParams && procParams.p === p && procParams.fm === fm && procParams.kar === kar && procBuf){ setStatus("変換済みです"); return; }
   const gen = ++procGen;
   if (p === 0 && fm === 0){
@@ -460,39 +637,59 @@ async function run(gen, p, fm, kar){
 }
 function swapProc(buf, params){
   procBuf = buf; procParams = params; hideSave();
-  if (playing && mode === "proc"){ const pos = currentPos(); stop(); offset = pos; play(); }
+  if (playing && mode === "proc" && !useRT()) restart();
 }
 function scheduleProcess(){
   clearTimeout(debounce);
+  hideSave();
   if (!origBuf) return;
   procGen++; // 進行中の変換を止める
+  $("render").disabled = false;
+  if (S.engine === "rt"){ rtSync(); startProcess(); return; }
   setStatus("設定が変わりました…");
   debounce = setTimeout(startProcess, 500);
 }
 
 // ---------- 再生 ----------
-function currentPos(){ return playing ? Math.min(ctx.currentTime - startAt, curBuf().duration) : offset; }
+function duration(){ return origBuf ? origBuf.duration : 0; }
+function currentPos(){ return playing ? Math.min(ctx.currentTime - startAt, duration()) : offset; }
 function curBuf(){ return mode === "orig" ? origBuf : (procBuf || origBuf); }
-function play(){
-  const buf = curBuf(); if (!buf) return;
+async function play(){
+  if (!origBuf) return;
   ensureCtx(); ctx.resume();
-  if (offset >= buf.duration - 0.05) offset = 0;
-  src = ctx.createBufferSource(); src.buffer = buf;
-  src.connect(mode === "orig" ? ctx.destination : chain.input);
+  if (offset >= duration() - 0.05) offset = 0;
   const token = ++playToken;
-  src.onended = () => { if (token === playToken && playing){ playing = false; offset = 0; updatePlayBtn(); } };
-  src.start(0, offset); startAt = ctx.currentTime - offset; playing = true;
-  updatePlayBtn(); tick();
+  playing = true; updatePlayBtn();
+  startAt = ctx.currentTime - offset;
+  if (useRT()){
+    try { await ensureRT(); }
+    catch(err){ playing = false; updatePlayBtn(); setStatus("この端末ではリアルタイムが使えません：" + err.message, true); return; }
+    if (token !== playToken) return;
+    rtSync();
+    rtNode.port.postMessage({type:"play", t: offset*origBuf.sampleRate});
+    rtPlaying = true;
+    startAt = ctx.currentTime - offset;
+  } else {
+    src = ctx.createBufferSource(); src.buffer = curBuf();
+    src.connect(mode === "orig" ? ctx.destination : chain.input);
+    src.onended = () => { if (token === playToken && playing){ playing = false; offset = 0; updatePlayBtn(); } };
+    src.start(0, offset);
+  }
+  tick();
 }
 function stop(){
-  if (src){ playToken++; try { src.stop(); } catch(e){} src.disconnect(); src = null; }
-  if (playing){ offset = Math.min(ctx.currentTime - startAt, curBuf().duration); playing = false; }
+  playToken++;
+  if (src){ try { src.stop(); } catch(e){} src.disconnect(); src = null; }
+  if (rtPlaying){ rtNode.port.postMessage({type:"stop"}); rtPlaying = false; }
+  if (playing){ offset = Math.min(ctx.currentTime - startAt, duration()); playing = false; }
   updatePlayBtn();
 }
+function restart(){ const pos = currentPos(); stop(); offset = pos; play(); }
 function updatePlayBtn(){ $("play").textContent = playing ? "■ 停止" : "▶ 再生"; }
 function tick(){
   if (!playing){ $("seek").value = offset; $("tNow").textContent = mmss(offset); return; }
   const pos = currentPos();
+  if (rtPlaying && pos >= duration()){ stop(); offset = 0; tick(); return; }
   if (!seeking){ $("seek").value = pos; $("tNow").textContent = mmss(pos); }
   requestAnimationFrame(tick);
 }
@@ -510,14 +707,28 @@ document.querySelectorAll("#mode button").forEach(b => b.addEventListener("click
   if (was) play();
 }));
 
+// ---------- 変換方式 ----------
+const ENGINE_HINT = {
+  kar: "ドラムなどのアタックをぼやけさせずに高さを変えます。変換に少し時間がかかります。",
+  voice: "声だけの録音向け。伴奏ありより約2倍速く変換します。",
+  rt: "音質は少し落ちますが、再生しながらスライダーを動かすとすぐ音が変わります。保存も速いです。"
+};
+function showEngine(){
+  document.querySelectorAll("#engine button").forEach(b => b.classList.toggle("on", b.dataset.e === S.engine));
+  $("engineHint").textContent = ENGINE_HINT[S.engine];
+}
+showEngine();
+document.querySelectorAll("#engine button").forEach(b => b.addEventListener("click", () => {
+  const v = b.dataset.e; if (v === S.engine) return;
+  const wasRT = useRT();
+  S.engine = v; saveSettings(); showEngine();
+  if (v === "rt"){ procBuf = null; procParams = null; setBar(0); }
+  if (playing && mode === "proc" && (wasRT || useRT())) restart();
+  scheduleProcess();
+}));
+
 // ---------- スライダー ----------
 const SHIFT_KEYS = ["pitch","formant"];
-function showKar(){ document.querySelectorAll("#kar button").forEach(b => b.classList.toggle("on", (b.dataset.k === "1") === S.karaoke)); }
-showKar();
-document.querySelectorAll("#kar button").forEach(b => b.addEventListener("click", () => {
-  const v = b.dataset.k === "1"; if (v === S.karaoke) return;
-  S.karaoke = v; saveSettings(); showKar(); scheduleProcess();
-}));
 function showVal(k){ $("v_"+k).textContent = FMT[k](S[k]); }
 Object.keys(DEFAULTS).forEach(k => {
   const el = $(k); el.value = S[k]; showVal(k);
@@ -537,9 +748,24 @@ document.querySelectorAll("[data-reset]").forEach(b => b.addEventListener("click
   if (b.dataset.reset === "pitch") setVals({pitch:0, formant:0});
   else setVals({low:0, mid:0, high:0, lowcut:0, comp:0, vol:0});
 }));
-document.querySelectorAll("[data-preset]").forEach(b => b.addEventListener("click", () => {
-  setVals(b.dataset.preset === "m2f" ? {pitch:5, formant:2.5} : {pitch:-5, formant:-2.5});
-}));
+
+// リアルタイム方式で全体を一気に作る（保存用）
+async function renderRT(){
+  const ch = origBuf.numberOfChannels, sr = origBuf.sampleRate, len = origBuf.length;
+  const eng = new RTEngine(sr);
+  const chs = []; for (let c=0;c<ch;c++) chs.push(origBuf.getChannelData(c));
+  eng.load(chs, isDualMono(origBuf));
+  const [p, F] = factors(); eng.setParams(p, F); eng.seek(0);
+  const out = ctx.createBuffer(ch, len, sr);
+  const outs = []; for (let c=0;c<ch;c++) outs.push(out.getChannelData(c));
+  let last = performance.now();
+  for (let o=0;o<len;o+=4096){
+    eng.render(outs, Math.min(4096, len-o), o);
+    if (performance.now() - last > 40){ setBar(o/len); await new Promise(r => setTimeout(r, 0)); last = performance.now(); }
+  }
+  setBar(1);
+  return out;
+}
 
 // ---------- WAV 書き出し ----------
 let wavFile = null, wavUrl = null;
@@ -564,9 +790,10 @@ function encodeWav(buf){
   return new Blob([ab], {type:"audio/wav"});
 }
 $("render").addEventListener("click", async () => {
-  const buf = procBuf || origBuf; if (!buf) return;
+  if (!origBuf) return;
   $("render").disabled = true; setStatus("WAVを作っています…");
   try {
+    const buf = S.engine === "rt" ? await renderRT() : (procBuf || origBuf);
     const off = new OfflineAudioContext(buf.numberOfChannels, buf.length, buf.sampleRate);
     const c = buildChain(off); c.output.connect(off.destination); c.apply(S);
     const s = off.createBufferSource(); s.buffer = buf; s.connect(c.input); s.start();
