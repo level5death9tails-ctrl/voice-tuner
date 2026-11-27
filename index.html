@@ -82,6 +82,11 @@ button.small{padding:6px 10px;font-size:12px;font-weight:500}
     <button class="small" data-preset="m2f">男→女</button>
     <button class="small" data-preset="f2m">女→男</button>
   </div>
+  <div class="seg" id="kar" style="margin:10px 0 2px">
+    <button data-k="1">伴奏あり</button>
+    <button data-k="0">声だけ（速い）</button>
+  </div>
+  <p class="hint" style="margin-top:6px">伴奏ありは、ドラムなどのアタックをぼやけさせずに高さを変えます（処理に約2倍の時間がかかります）。</p>
   <div class="row"><div class="top"><span>声の高さ（半音）</span><span class="val" id="v_pitch"></span></div>
     <input type="range" id="pitch" min="-12" max="12" step="0.5"></div>
   <div class="row"><div class="top"><span>フォルマント（声の質感）</span><span class="val" id="v_formant"></span></div>
@@ -119,9 +124,12 @@ button.small{padding:6px 10px;font-size:12px;font-weight:500}
 "use strict";
 // ---------- 設定 ----------
 const DEFAULTS = {pitch:0, formant:0, low:0, mid:0, high:0, lowcut:0, comp:0, vol:0};
+// 伴奏ありモード：叩く音を分けて短い窓で、伸びる音は大きい窓で高さを変える（数値テストで決めた値）
+const KARAOKE_OPTS = {percShift: 512, beta: 2, big: 1};
 const KEY = "voice-tuner-settings";
 let S = {...DEFAULTS};
 try { Object.assign(S, JSON.parse(localStorage.getItem(KEY) || "{}")); } catch(e){}
+if (typeof S.karaoke !== "boolean") S.karaoke = true;
 function saveSettings(){ try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e){} }
 
 const $ = id => document.getElementById(id);
@@ -164,9 +172,9 @@ function hermite(a, t){
   const c1 = 0.5*(x2-x0), c2 = x0 - 2.5*x1 + 2*x2 - 0.5*x3, c3 = 0.5*(x3-x0) + 1.5*(x1-x2);
   return ((c3*f + c2)*f + c1)*f + x1;
 }
-async function shiftChannel(x, sr, pitchFactor, formantFactor, progress, cancelled){
+async function shiftChannel(x, sr, pitchFactor, formantFactor, progress, cancelled, opts = {}){
   const p = pitchFactor, F = formantFactor;
-  const N = sr > 32000 ? 2048 : 1024, osamp = 8, Hs = N/osamp, half = N/2;
+  const N = opts.nsize || (sr > 32000 ? 2048 : 1024) * (opts.big ? 2 : 1), osamp = 8, Hs = N/osamp, half = N/2;
   const TWO_PI = 2*Math.PI;
   const fft = makeFFT(N);
   const win = new Float64Array(N);
@@ -264,6 +272,79 @@ async function shiftChannel(x, sr, pitchFactor, formantFactor, progress, cancell
   return y;
 }
 
+// ---------- 伸びる音／叩く音の分離（HPSS） ----------
+// 時間方向の中央値＝伸びる音、周波数方向の中央値＝叩く音。叩く音の割合をマスクにして取り出す。
+function median(buf, n){
+  for (let i=1;i<n;i++){ const v = buf[i]; let j = i-1; while (j >= 0 && buf[j] > v){ buf[j+1] = buf[j]; j--; } buf[j+1] = v; }
+  return buf[n>>1];
+}
+async function splitPercussive(x, sr, progress, cancelled, beta = 1){
+  const N = sr > 32000 ? 2048 : 1024, H = N/2, half = N/2, KT = 4, KF = 6;  // 時間 9 フレーム・周波数 13 ビン
+  const fft = makeFFT(N);
+  const win = new Float64Array(N);
+  for (let i=0;i<N;i++) win[i] = Math.sqrt(0.5 - 0.5*Math.cos(2*Math.PI*i/N));  // 50%重なりで元に戻る窓
+  const len = x.length, padded = new Float32Array(len + 2*N); padded.set(x, N);
+  const frames = Math.floor((padded.length - N)/H) + 1;
+  const R = 2*KT + 1;
+  const ringRe = [], ringIm = [], ringMag = [];
+  for (let r=0;r<R;r++){ ringRe.push(new Float64Array(half+1)); ringIm.push(new Float64Array(half+1)); ringMag.push(new Float32Array(half+1)); }
+  const re = new Float64Array(N), im = new Float64Array(N);
+  const out = new Float32Array(padded.length);
+  const tbuf = new Float32Array(R), fbuf = new Float32Array(2*KF+1);
+  const analyze = f => {
+    const slot = ((f % R) + R) % R;
+    if (f < 0 || f >= frames){ ringMag[slot].fill(0); ringRe[slot].fill(0); ringIm[slot].fill(0); return; }
+    const pos = f*H;
+    for (let i=0;i<N;i++){ re[i] = padded[pos+i]*win[i]; im[i] = 0; }
+    fft(re, im, false);
+    const a = ringRe[slot], b = ringIm[slot], m = ringMag[slot];
+    for (let k=0;k<=half;k++){ a[k] = re[k]; b[k] = im[k]; m[k] = Math.sqrt(re[k]*re[k] + im[k]*im[k]); }
+  };
+  for (let f=-KT; f<KT; f++) analyze(f);
+  let lastYield = performance.now();
+  for (let f=0; f<frames; f++){
+    analyze(f + KT);
+    const slot = f % R, m = ringMag[slot], a = ringRe[slot], b = ringIm[slot];
+    for (let k=0;k<=half;k++){
+      for (let r=0;r<R;r++) tbuf[r] = ringMag[r][k];
+      const hv = median(tbuf, R);
+      let n = 0;
+      for (let j=k-KF;j<=k+KF;j++) fbuf[n++] = (j >= 0 && j <= half) ? m[j] : 0;
+      const pv = median(fbuf, n);
+      const hb = hv*beta, mask = pv*pv/(hb*hb + pv*pv + 1e-20);
+      re[k] = a[k]*mask; im[k] = b[k]*mask;
+    }
+    im[0] = 0; im[half] = 0;
+    for (let k=half+1;k<N;k++){ re[k] = re[N-k]; im[k] = -im[N-k]; }
+    fft(re, im, true);
+    const pos = f*H;
+    for (let i=0;i<N;i++) out[pos+i] += re[i]*win[i]/N;
+    if (performance.now() - lastYield > 40){
+      progress(f/frames);
+      await new Promise(r => setTimeout(r, 0));
+      if (cancelled()) return null;
+      lastYield = performance.now();
+    }
+  }
+  return out.slice(N, N+len);
+}
+// 叩く音は高さを変えずに残し、伸びる音だけ高さを変えて足し戻す
+async function shiftKeepDrums(x, sr, pf, ff, progress, cancelled, opts = {}){
+  const perc = await splitPercussive(x, sr, q => progress(q*0.3), cancelled, opts.beta || 1);
+  if (!perc) return null;
+  const harm = new Float32Array(x.length);
+  for (let i=0;i<x.length;i++) harm[i] = x[i] - perc[i];
+  const y = await shiftChannel(harm, sr, pf, ff, q => progress(0.3 + q*0.6), cancelled, opts);
+  if (!y) return null;
+  let p2 = perc;
+  if (opts.percShift){
+    p2 = await shiftChannel(perc, sr, pf, ff, q => progress(0.9 + q*0.1), cancelled, {nsize: sr > 32000 ? opts.percShift : opts.percShift/2});
+    if (!p2) return null;
+  }
+  for (let i=0;i<y.length;i++) y[i] += p2[i];
+  return y;
+}
+
 // ---------- 音の流れ（EQ など） ----------
 function buildChain(ctx){
   const hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.Q.value = 0.707;
@@ -331,26 +412,38 @@ $("file").addEventListener("change", async e => {
 // ---------- 変換 ----------
 function startProcess(){
   if (!origBuf) return;
-  const p = S.pitch, fm = S.formant;
-  if (procParams && procParams.p === p && procParams.fm === fm && procBuf) return;
+  const p = S.pitch, fm = S.formant, kar = S.karaoke;
+  if (procParams && procParams.p === p && procParams.fm === fm && procParams.kar === kar && procBuf){ setStatus("変換済みです"); return; }
   const gen = ++procGen;
   if (p === 0 && fm === 0){
-    swapProc(origBuf, {p, fm}); setStatus(""); setBar(0); return;
+    swapProc(origBuf, {p, fm, kar}); setStatus(""); setBar(0); return;
   }
-  run(gen, p, fm);
+  run(gen, p, fm, kar);
 }
-async function run(gen, p, fm){
+// 左右がほぼ同じなら1回の処理で済ませる
+function isDualMono(buf){
+  if (buf.numberOfChannels < 2) return false;
+  const a = buf.getChannelData(0), b = buf.getChannelData(1);
+  let d = 0, e = 0;
+  for (let i=0;i<a.length;i+=7){ const x = a[i]-b[i]; d += x*x; e += a[i]*a[i] + b[i]*b[i]; }
+  return d <= e*1e-4;
+}
+async function run(gen, p, fm, kar){
   const pf = Math.pow(2, p/12), ff = Math.pow(2, fm/12);
   const ch = origBuf.numberOfChannels, sr = origBuf.sampleRate;
   const outBuf = ctx.createBuffer(ch, origBuf.length, sr);
   setStatus("高さを変換中…"); $("render").disabled = true;
   const t0 = performance.now();
-  for (let c=0;c<ch;c++){
-    const y = await shiftChannel(origBuf.getChannelData(c), sr, pf, ff,
-      q => { if (gen === procGen) setBar((c+q)/ch); }, () => gen !== procGen);
+  const work = isDualMono(origBuf) ? 1 : ch;
+  const shift = kar ? shiftKeepDrums : shiftChannel;
+  const opts = kar ? KARAOKE_OPTS : {};
+  for (let c=0;c<work;c++){
+    const y = await shift(origBuf.getChannelData(c), sr, pf, ff,
+      q => { if (gen === procGen) setBar((c+q)/work); }, () => gen !== procGen, opts);
     if (!y) return;
     outBuf.copyToChannel(y, c);
   }
+  for (let c=work;c<ch;c++) outBuf.copyToChannel(outBuf.getChannelData(0), c);
   if (gen !== procGen) return;
   // 変換で下がった音量を元に合わせる
   let ei = 0, eo = 0;
@@ -363,7 +456,7 @@ async function run(gen, p, fm){
   setBar(1);
   setStatus("変換できました（" + ((performance.now()-t0)/1000).toFixed(1) + "秒）");
   $("render").disabled = false;
-  swapProc(outBuf, {p, fm});
+  swapProc(outBuf, {p, fm, kar});
 }
 function swapProc(buf, params){
   procBuf = buf; procParams = params; hideSave();
@@ -419,6 +512,12 @@ document.querySelectorAll("#mode button").forEach(b => b.addEventListener("click
 
 // ---------- スライダー ----------
 const SHIFT_KEYS = ["pitch","formant"];
+function showKar(){ document.querySelectorAll("#kar button").forEach(b => b.classList.toggle("on", (b.dataset.k === "1") === S.karaoke)); }
+showKar();
+document.querySelectorAll("#kar button").forEach(b => b.addEventListener("click", () => {
+  const v = b.dataset.k === "1"; if (v === S.karaoke) return;
+  S.karaoke = v; saveSettings(); showKar(); scheduleProcess();
+}));
 function showVal(k){ $("v_"+k).textContent = FMT[k](S[k]); }
 Object.keys(DEFAULTS).forEach(k => {
   const el = $(k); el.value = S[k]; showVal(k);
