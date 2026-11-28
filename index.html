@@ -43,8 +43,8 @@ button.small{padding:6px 10px;font-size:12px;font-weight:500}
 .time{display:flex;justify-content:space-between;font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums}
 .prog{height:6px;background:var(--track);border-radius:3px;overflow:hidden;margin:8px 0 2px}
 .prog div{height:100%;width:0;background:var(--accent);transition:width .1s}
-#status{font-size:12px;color:var(--sub);min-height:18px}
-#status.warn{color:var(--warn)}
+#status,#saveStatus{font-size:12px;color:var(--sub);min-height:18px;margin-top:6px}
+#status.warn,#saveStatus.warn{color:var(--warn)}
 .saveLinks{margin-top:10px;display:none;gap:8px}
 .saveLinks a{flex:1;text-align:center;text-decoration:none;background:var(--track);color:var(--text);padding:11px;border-radius:10px;font-weight:600}
 </style>
@@ -64,30 +64,32 @@ button.small{padding:6px 10px;font-size:12px;font-weight:500}
   <h2>再生</h2>
   <div class="seg" id="mode">
     <button data-m="orig">元の音</button>
-    <button data-m="proc" class="on">調整後</button>
+    <button data-m="rt" class="on">リアルタイム</button>
+    <button data-m="hq">高品質</button>
   </div>
+  <p class="hint" id="modeHint" style="margin:6px 0 0"></p>
   <div class="row" style="margin-bottom:4px">
     <input id="seek" type="range" min="0" max="1" step="0.01" value="0" disabled>
     <div class="time"><span id="tNow">0:00</span><span id="tDur">0:00</span></div>
   </div>
   <div class="btns"><button id="play" class="primary" disabled>▶ 再生</button></div>
-  <div class="prog"><div id="bar"></div></div>
-  <div id="status"></div>
 </section>
 
 <section class="card">
   <h2>高さ <button class="small" data-reset="pitch">リセット</button></h2>
   <p class="hint">フォルマントは声の「質感」です。0 のままだと高さだけが変わり、機械っぽさ・早回しっぽさが出にくくなります。男性→女性っぽくするときは＋側へ少し動かします。</p>
-  <div class="seg" id="engine" style="margin:4px 0 2px">
-    <button data-e="kar">伴奏あり</button>
-    <button data-e="voice">声だけ</button>
-    <button data-e="rt">リアルタイム</button>
-  </div>
-  <p class="hint" style="margin-top:6px" id="engineHint"></p>
   <div class="row"><div class="top"><span>声の高さ（半音）</span><span class="val" id="v_pitch"></span></div>
-    <input type="range" id="pitch" min="-12" max="12" step="0.5"></div>
+    <input type="range" id="pitch" min="-12" max="12" step="1"></div>
   <div class="row"><div class="top"><span>フォルマント（声の質感）</span><span class="val" id="v_formant"></span></div>
     <input type="range" id="formant" min="-6" max="6" step="0.5"></div>
+</section>
+
+<section class="card">
+  <h2>高品質に変換</h2>
+  <p class="hint">リアルタイムより和音がきれいになり、ドラムもぼやけにくくなります。3分の曲でスマホなら1〜2分ほどかかります。</p>
+  <div class="btns"><button id="convert" disabled>変換する</button></div>
+  <div class="prog"><div id="bar"></div></div>
+  <div id="status"></div>
 </section>
 
 <section class="card">
@@ -108,8 +110,9 @@ button.small{padding:6px 10px;font-size:12px;font-weight:500}
 
 <section class="card">
   <h2>保存（WAV）</h2>
-  <p class="hint">いまの設定で書き出します。できたら「共有・保存」から「ファイルに保存」を選べます。</p>
+  <p class="hint">「高品質」を選んでいて変換済みならその音で、それ以外はリアルタイムの音で書き出します。できたら「共有・保存」から「ファイルに保存」を選べます。</p>
   <div class="btns"><button id="render" class="primary" disabled>WAVを作る</button></div>
+  <div id="saveStatus"></div>
   <div class="saveLinks" id="saveLinks">
     <button id="share">共有・保存</button>
     <a id="dl" href="#">ダウンロード</a>
@@ -126,8 +129,8 @@ const KARAOKE_OPTS = {percShift: 512, beta: 2, big: 1};
 const KEY = "voice-tuner-settings";
 let S = {...DEFAULTS};
 try { Object.assign(S, JSON.parse(localStorage.getItem(KEY) || "{}")); } catch(e){}
-if (!["kar","voice","rt"].includes(S.engine)) S.engine = S.karaoke === false ? "voice" : "kar";
-delete S.karaoke;
+delete S.karaoke; delete S.engine;
+S.pitch = Math.round(S.pitch);
 function saveSettings(){ try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e){} }
 
 const $ = id => document.getElementById(id);
@@ -521,9 +524,9 @@ function buildChain(ctx){
 // ---------- 状態 ----------
 let ctx = null, chain = null;
 let origBuf = null, procBuf = null, fileName = "voice";
-let mode = "proc";
+let mode = "rt";   // orig: 元の音 / rt: リアルタイム / hq: 高品質（変換済み）
 let src = null, playing = false, startAt = 0, offset = 0, playToken = 0, rtPlaying = false;
-let procGen = 0, procParams = null, debounce = null;
+let procGen = 0, procParams = null, converting = false;
 let rtNode = null, rtReady = null, rtLoaded = null;
 
 function ensureCtx(){
@@ -538,6 +541,8 @@ function setStatus(t, warn){ $("status").textContent = t; $("status").className 
 function setBar(p){ $("bar").style.width = Math.round(p*100) + "%"; }
 const mmss = s => { s = Math.max(0, s|0); return Math.floor(s/60) + ":" + String(s%60).padStart(2,"0"); };
 const factors = () => [Math.pow(2, S.pitch/12), Math.pow(2, S.formant/12)];
+// 高品質の音がいまの設定で作られているか
+const hqFresh = () => !!procBuf && procParams.p === S.pitch && procParams.fm === S.formant;
 
 // ---------- リアルタイム再生（AudioWorklet） ----------
 function ensureRT(){
@@ -561,12 +566,11 @@ function rtSync(){
   }
   const [p, F] = factors(); rtNode.port.postMessage({type:"params", p, F});
 }
-const useRT = () => mode === "proc" && S.engine === "rt";
 
 // ---------- ファイル読み込み ----------
 $("file").addEventListener("change", async e => {
   const f = e.target.files && e.target.files[0]; if (!f) return;
-  stop(); ensureCtx();
+  stop(); ensureCtx(); cancelConvert();
   fileName = f.name.replace(/\.[^.]+$/, "") || "voice";
   $("fileInfo").textContent = "読み込み中… " + f.name;
   try {
@@ -580,23 +584,12 @@ $("file").addEventListener("change", async e => {
   procBuf = null; procParams = null; offset = 0;
   $("seek").max = origBuf.duration; $("seek").value = 0; $("seek").disabled = false;
   $("tDur").textContent = mmss(origBuf.duration); $("tNow").textContent = "0:00";
-  $("play").disabled = false; $("render").disabled = false;
-  hideSave();
-  startProcess();
+  $("play").disabled = false; $("render").disabled = false; $("convert").disabled = false;
+  hideSave(); setBar(0); setStatus("まだ変換していません");
+  if (mode === "hq") setMode("rt"); else showModeHint();
 });
 
-// ---------- 変換 ----------
-function startProcess(){
-  if (!origBuf) return;
-  if (S.engine === "rt"){ setBar(0); setStatus("リアルタイム：再生しながら調整できます"); return; }
-  const p = S.pitch, fm = S.formant, kar = S.engine === "kar";
-  if (procParams && procParams.p === p && procParams.fm === fm && procParams.kar === kar && procBuf){ setStatus("変換済みです"); return; }
-  const gen = ++procGen;
-  if (p === 0 && fm === 0){
-    swapProc(origBuf, {p, fm, kar}); setStatus(""); setBar(0); return;
-  }
-  run(gen, p, fm, kar);
-}
+// ---------- 高品質に変換 ----------
 // 左右がほぼ同じなら1回の処理で済ませる
 function isDualMono(buf){
   if (buf.numberOfChannels < 2) return false;
@@ -605,18 +598,26 @@ function isDualMono(buf){
   for (let i=0;i<a.length;i+=7){ const x = a[i]-b[i]; d += x*x; e += a[i]*a[i] + b[i]*b[i]; }
   return d <= e*1e-4;
 }
-async function run(gen, p, fm, kar){
+function cancelConvert(){ procGen++; converting = false; $("convert").textContent = "変換する"; }
+$("convert").addEventListener("click", () => {
+  if (!origBuf) return;
+  if (converting){ cancelConvert(); setBar(0); setStatus("変換をやめました"); return; }
+  if (hqFresh()){ setStatus("この設定ではもう変換済みです"); setMode("hq"); return; }
+  convert(++procGen, S.pitch, S.formant);
+});
+async function convert(gen, p, fm){
+  const params = {p, fm};
+  if (p === 0 && fm === 0){ finishConvert(origBuf, params, 0); return; }
   const pf = Math.pow(2, p/12), ff = Math.pow(2, fm/12);
   const ch = origBuf.numberOfChannels, sr = origBuf.sampleRate;
   const outBuf = ctx.createBuffer(ch, origBuf.length, sr);
-  setStatus("高さを変換中…"); $("render").disabled = true;
+  converting = true; $("convert").textContent = "変換をやめる";
+  setStatus("変換中…"); setBar(0);
   const t0 = performance.now();
   const work = isDualMono(origBuf) ? 1 : ch;
-  const shift = kar ? shiftKeepDrums : shiftChannel;
-  const opts = kar ? KARAOKE_OPTS : {};
   for (let c=0;c<work;c++){
-    const y = await shift(origBuf.getChannelData(c), sr, pf, ff,
-      q => { if (gen === procGen) setBar((c+q)/work); }, () => gen !== procGen, opts);
+    const y = await shiftKeepDrums(origBuf.getChannelData(c), sr, pf, ff,
+      q => { if (gen === procGen) setBar((c+q)/work); }, () => gen !== procGen, KARAOKE_OPTS);
     if (!y) return;
     outBuf.copyToChannel(y, c);
   }
@@ -630,47 +631,63 @@ async function run(gen, p, fm, kar){
   }
   const g = eo > 0 ? Math.min(3, Math.max(0.5, Math.sqrt(ei/eo))) : 1;
   for (let c=0;c<ch;c++){ const b = outBuf.getChannelData(c); for (let i=0;i<b.length;i++) b[i] *= g; }
-  setBar(1);
-  setStatus("変換できました（" + ((performance.now()-t0)/1000).toFixed(1) + "秒）");
-  $("render").disabled = false;
-  swapProc(outBuf, {p, fm, kar});
+  finishConvert(outBuf, params, performance.now() - t0);
 }
-function swapProc(buf, params){
-  procBuf = buf; procParams = params; hideSave();
-  if (playing && mode === "proc" && !useRT()) restart();
+function finishConvert(buf, params, ms){
+  converting = false; $("convert").textContent = "変換する";
+  procBuf = buf; procParams = params; hideSave(); setBar(1);
+  setStatus("変換できました" + (ms ? "（" + (ms/1000).toFixed(1) + "秒）" : "") + "。再生を「高品質」に切り替えました");
+  setMode("hq");
 }
-function scheduleProcess(){
-  clearTimeout(debounce);
+// 高さ・フォルマントを動かしたとき
+function onShiftChange(){
   hideSave();
+  rtSync();
   if (!origBuf) return;
-  procGen++; // 進行中の変換を止める
-  $("render").disabled = false;
-  if (S.engine === "rt"){ rtSync(); startProcess(); return; }
-  setStatus("設定が変わりました…");
-  debounce = setTimeout(startProcess, 500);
+  if (converting){ cancelConvert(); setBar(0); setStatus("設定が変わったので変換をやめました"); }
+  else if (procBuf && !hqFresh()){ setBar(0); setStatus("設定が変わりました。高品質で聴くにはもう一度変換してください"); }
+  showModeHint();
 }
 
 // ---------- 再生 ----------
+const MODE_HINT = {
+  orig: "加工する前の音です。",
+  rt: "音質は少し落ちますが、スライダーを動かすとすぐ音が変わります。",
+  hq: "変換した音です。"
+};
+function showModeHint(){
+  let t = MODE_HINT[mode];
+  if (mode === "hq" && !procBuf) t = "まだ変換していません。下の「変換する」を押してください。";
+  else if (mode === "hq" && !hqFresh()) t = "前の設定で変換した音です。いまの設定で聴くにはもう一度変換してください。";
+  $("modeHint").textContent = t;
+}
+function setMode(m){
+  const was = playing, pos = currentPos(); stop(); offset = pos;
+  mode = m;
+  document.querySelectorAll("#mode button").forEach(x => x.classList.toggle("on", x.dataset.m === m));
+  showModeHint();
+  if (was) play();
+}
 function duration(){ return origBuf ? origBuf.duration : 0; }
 function currentPos(){ return playing ? Math.min(ctx.currentTime - startAt, duration()) : offset; }
-function curBuf(){ return mode === "orig" ? origBuf : (procBuf || origBuf); }
 async function play(){
   if (!origBuf) return;
+  if (mode === "hq" && !procBuf){ showModeHint(); return; }
   ensureCtx(); ctx.resume();
   if (offset >= duration() - 0.05) offset = 0;
   const token = ++playToken;
   playing = true; updatePlayBtn();
   startAt = ctx.currentTime - offset;
-  if (useRT()){
+  if (mode === "rt"){
     try { await ensureRT(); }
-    catch(err){ playing = false; updatePlayBtn(); setStatus("この端末ではリアルタイムが使えません：" + err.message, true); return; }
+    catch(err){ playing = false; updatePlayBtn(); $("modeHint").textContent = "この端末ではリアルタイムが使えません。「変換する」で高品質を作って聴いてください。"; return; }
     if (token !== playToken) return;
     rtSync();
     rtNode.port.postMessage({type:"play", t: offset*origBuf.sampleRate});
     rtPlaying = true;
     startAt = ctx.currentTime - offset;
   } else {
-    src = ctx.createBufferSource(); src.buffer = curBuf();
+    src = ctx.createBufferSource(); src.buffer = mode === "orig" ? origBuf : procBuf;
     src.connect(mode === "orig" ? ctx.destination : chain.input);
     src.onended = () => { if (token === playToken && playing){ playing = false; offset = 0; updatePlayBtn(); } };
     src.start(0, offset);
@@ -684,7 +701,6 @@ function stop(){
   if (playing){ offset = Math.min(ctx.currentTime - startAt, duration()); playing = false; }
   updatePlayBtn();
 }
-function restart(){ const pos = currentPos(); stop(); offset = pos; play(); }
 function updatePlayBtn(){ $("play").textContent = playing ? "■ 停止" : "▶ 再生"; }
 function tick(){
   if (!playing){ $("seek").value = offset; $("tNow").textContent = mmss(offset); return; }
@@ -700,32 +716,9 @@ $("seek").addEventListener("change", () => {
   seeking = false; const was = playing; stop(); offset = +$("seek").value; if (was) play(); else tick();
 });
 document.querySelectorAll("#mode button").forEach(b => b.addEventListener("click", () => {
-  if (mode === b.dataset.m) return;
-  const was = playing, pos = currentPos(); stop(); offset = pos;
-  mode = b.dataset.m;
-  document.querySelectorAll("#mode button").forEach(x => x.classList.toggle("on", x === b));
-  if (was) play();
+  if (mode !== b.dataset.m) setMode(b.dataset.m);
 }));
-
-// ---------- 変換方式 ----------
-const ENGINE_HINT = {
-  kar: "ドラムなどのアタックをぼやけさせずに高さを変えます。変換に少し時間がかかります。",
-  voice: "声だけの録音向け。伴奏ありより約2倍速く変換します。",
-  rt: "音質は少し落ちますが、再生しながらスライダーを動かすとすぐ音が変わります。保存も速いです。"
-};
-function showEngine(){
-  document.querySelectorAll("#engine button").forEach(b => b.classList.toggle("on", b.dataset.e === S.engine));
-  $("engineHint").textContent = ENGINE_HINT[S.engine];
-}
-showEngine();
-document.querySelectorAll("#engine button").forEach(b => b.addEventListener("click", () => {
-  const v = b.dataset.e; if (v === S.engine) return;
-  const wasRT = useRT();
-  S.engine = v; saveSettings(); showEngine();
-  if (v === "rt"){ procBuf = null; procParams = null; setBar(0); }
-  if (playing && mode === "proc" && (wasRT || useRT())) restart();
-  scheduleProcess();
-}));
+showModeHint();
 
 // ---------- スライダー ----------
 const SHIFT_KEYS = ["pitch","formant"];
@@ -734,7 +727,7 @@ Object.keys(DEFAULTS).forEach(k => {
   const el = $(k); el.value = S[k]; showVal(k);
   el.addEventListener("input", () => {
     S[k] = +el.value; showVal(k); saveSettings();
-    if (SHIFT_KEYS.includes(k)) scheduleProcess();
+    if (SHIFT_KEYS.includes(k)) onShiftChange();
     else { if (chain) chain.apply(S); hideSave(); }
   });
 });
@@ -742,7 +735,7 @@ function setVals(obj){
   let shift = false;
   for (const k in obj){ S[k] = obj[k]; $(k).value = obj[k]; showVal(k); if (SHIFT_KEYS.includes(k)) shift = true; }
   saveSettings(); if (chain) chain.apply(S); hideSave();
-  if (shift) scheduleProcess();
+  if (shift) onShiftChange();
 }
 document.querySelectorAll("[data-reset]").forEach(b => b.addEventListener("click", () => {
   if (b.dataset.reset === "pitch") setVals({pitch:0, formant:0});
@@ -761,16 +754,15 @@ async function renderRT(){
   let last = performance.now();
   for (let o=0;o<len;o+=4096){
     eng.render(outs, Math.min(4096, len-o), o);
-    if (performance.now() - last > 40){ setBar(o/len); await new Promise(r => setTimeout(r, 0)); last = performance.now(); }
+    if (performance.now() - last > 40){ await new Promise(r => setTimeout(r, 0)); last = performance.now(); }
   }
-  setBar(1);
   return out;
 }
 
 // ---------- WAV 書き出し ----------
 let wavFile = null, wavUrl = null;
 function hideSave(){
-  $("saveLinks").style.display = "none";
+  $("saveLinks").style.display = "none"; $("saveStatus").textContent = "";
   if (wavUrl){ URL.revokeObjectURL(wavUrl); wavUrl = null; } wavFile = null;
 }
 function encodeWav(buf){
@@ -789,27 +781,29 @@ function encodeWav(buf){
   }
   return new Blob([ab], {type:"audio/wav"});
 }
+function setSaveStatus(t, warn){ $("saveStatus").textContent = t; $("saveStatus").className = warn ? "warn" : ""; }
 $("render").addEventListener("click", async () => {
   if (!origBuf) return;
-  $("render").disabled = true; setStatus("WAVを作っています…");
+  $("render").disabled = true; setSaveStatus("WAVを作っています…");
   try {
-    const buf = S.engine === "rt" ? await renderRT() : (procBuf || origBuf);
+    const useHQ = mode === "hq" && hqFresh();
+    const buf = useHQ ? procBuf : await renderRT();
     const off = new OfflineAudioContext(buf.numberOfChannels, buf.length, buf.sampleRate);
     const c = buildChain(off); c.output.connect(off.destination); c.apply(S);
     const s = off.createBufferSource(); s.buffer = buf; s.connect(c.input); s.start();
     const rendered = await off.startRendering();
     const blob = encodeWav(rendered);
     hideSave();
-    const tag = (S.pitch ? "_p" + S.pitch : "") + (S.formant ? "_f" + S.formant : "");
+    const tag = (useHQ ? "_hq" : "") + (S.pitch ? "_p" + S.pitch : "") + (S.formant ? "_f" + S.formant : "");
     const name = fileName + (tag || "_tuned") + ".wav";
     wavFile = new File([blob], name, {type:"audio/wav"});
     wavUrl = URL.createObjectURL(blob);
     $("dl").href = wavUrl; $("dl").download = name;
     $("share").style.display = (navigator.canShare && navigator.canShare({files:[wavFile]})) ? "" : "none";
     $("saveLinks").style.display = "flex";
-    setStatus("できました：" + name + "（" + (blob.size/1048576).toFixed(1) + "MB）");
+    setSaveStatus("できました：" + name + "（" + (blob.size/1048576).toFixed(1) + "MB）");
   } catch(err){
-    setStatus("書き出しに失敗しました：" + err.message, true);
+    setSaveStatus("書き出しに失敗しました：" + err.message, true);
   }
   $("render").disabled = false;
 });
